@@ -250,6 +250,9 @@
     font-size:12.5px;color:var(--ink-soft);line-height:1.8;
     background:var(--moss-soft);border-radius:4px;padding:10px 12px;margin-bottom:14px;
   }
+  .data-grid{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:8px;}
+  .data-grid .btn{width:100%;line-height:1.4;padding-left:6px;padding-right:6px;}
+  .data-grid small{font-size:10.5px;opacity:.75;font-weight:400;}
   .import-result{font-size:13px;color:var(--moss-dark);margin-top:10px;min-height:18px;}
 
   footer{max-width:920px;margin:0 auto;padding:20px 28px 40px 52px;color:var(--ink-soft);font-size:12px;}
@@ -397,7 +400,17 @@
     </div>
     <div class="field" style="border-top:1px dashed var(--line);padding-top:16px;">
       <label>データ管理</label>
-      <button class="btn btn-ghost" id="openImport" style="width:100%;">過去ログを取り込み</button>
+      <button class="btn btn-ghost" id="openImport" style="width:100%;">過去ログを取り込み（貼り付け）</button>
+      <div class="data-grid">
+        <button class="btn btn-ghost" id="exportJsonBtn">バックアップ書き出し<br><small>JSON・全データ</small></button>
+        <button class="btn btn-ghost" id="importJsonBtn">バックアップ読み込み<br><small>JSON</small></button>
+        <button class="btn btn-ghost" id="exportTextBtn" style="grid-column:1 / -1;">記事を本文テキストで書き出し<br><small>「番号.日付_タイトル」形式・貼り付け取り込みと互換</small></button>
+      </div>
+      <input type="file" id="importFileInput" accept=".json,application/json,.txt,text/plain" style="display:none;">
+      <div class="import-result" id="dataPreview" style="display:none;">
+        <div id="dataPreviewText"></div>
+        <button class="btn btn-primary" id="dataPreviewRunBtn" style="width:100%;margin-top:8px;">この内容で取り込む</button>
+      </div>
     </div>
     <div class="import-result" id="settingsResult"></div>
     <div class="modal-actions">
@@ -719,6 +732,8 @@ document.getElementById('copyIllustBtn').addEventListener('click', () => {
 document.getElementById('openSettings').addEventListener('click', () => {
   document.getElementById('settingsIllustPrompt').value = illustPrompt;
   document.getElementById('settingsResult').textContent = '';
+  document.getElementById('dataPreview').style.display = 'none';
+  pendingImport = null;
   document.getElementById('settingsBackdrop').classList.add('open');
 });
 
@@ -1081,6 +1096,155 @@ document.getElementById('runImportBtn').addEventListener('click', async () => {
     resultEl.textContent = `完了（一部失敗）：新規 ${added} 件、更新 ${updated} 件、失敗 ${failed} 件　最後のエラー: ${lastError}`;
     setSyncState('err');
   }
+});
+
+
+// ===== エクスポート / インポート =====
+const BACKUP_APP = 'notelog';
+const BACKUP_VERSION = 1;
+
+function downloadFile(filename, text, mime){
+  const blob = new Blob([text], {type: mime + ';charset=utf-8'});
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url; a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 4000);
+}
+
+function ymdStamp(){
+  const d = new Date();
+  const z = n => String(n).padStart(2,'0');
+  return d.getFullYear() + z(d.getMonth()+1) + z(d.getDate());
+}
+
+function setDataResult(msg, isErr){
+  const el = document.getElementById('settingsResult');
+  el.textContent = msg;
+  el.style.color = isErr ? 'var(--thread)' : 'var(--moss-dark)';
+}
+
+// 全データ（記事・設定・ネタ帳）をJSONで書き出す
+document.getElementById('exportJsonBtn').addEventListener('click', () => {
+  const data = {
+    app: BACKUP_APP,
+    version: BACKUP_VERSION,
+    exportedAt: new Date().toISOString(),
+    records: records.map(r => ({date:r.date, title:r.title, body:r.body})),
+    settings: {illustPrompt},
+    ideas: ideas
+  };
+  downloadFile(`notelog_backup_${ymdStamp()}.json`, JSON.stringify(data, null, 2), 'application/json');
+  setDataResult(`書き出しました：記事 ${records.length} 件、ネタ ${ideas.length} 件`);
+});
+
+// 記事を既存の貼り付け取り込みと同じ形式のテキストで書き出す
+document.getElementById('exportTextBtn').addEventListener('click', () => {
+  const list = records.slice().sort((a,b) => a.date.localeCompare(b.date) || a.title.localeCompare(b.title));
+  const text = list.map(r => `${r.renban}.${r.date}_${r.title}\n${r.body}`).join('\n\n');
+  downloadFile(`notelog_articles_${ymdStamp()}.txt`, text + '\n', 'text/plain');
+  setDataResult(`書き出しました：記事 ${list.length} 件（テキスト）`);
+});
+
+document.getElementById('importJsonBtn').addEventListener('click', () => {
+  const inp = document.getElementById('importFileInput');
+  inp.value = '';
+  inp.click();
+});
+
+// 取り込み待ちの内容（プレビュー確認後に実行）
+let pendingImport = null;
+
+document.getElementById('importFileInput').addEventListener('change', async (e) => {
+  const file = e.target.files && e.target.files[0];
+  if(!file) return;
+  document.getElementById('dataPreview').style.display = 'none';
+  pendingImport = null;
+  let text;
+  try{ text = await file.text(); }
+  catch(err){ setDataResult('ファイルを読み込めませんでした', true); return; }
+
+  let recs = [], newIdeas = [], prompt = null, kind = '';
+  const trimmed = text.replace(/^\uFEFF/, '').trim();
+  if(trimmed.startsWith('{') || trimmed.startsWith('[')){
+    let obj;
+    try{ obj = JSON.parse(trimmed); }
+    catch(err){ setDataResult('JSONとして読み取れませんでした。ファイルをご確認ください。', true); return; }
+    if(Array.isArray(obj)) obj = {records: obj};
+    if(obj.app && obj.app !== BACKUP_APP){ setDataResult('このアプリ（noteろぐ）のバックアップではありません。', true); return; }
+    recs = (Array.isArray(obj.records) ? obj.records : [])
+      .filter(r => r && typeof r.title === 'string' && /^\d{8}$/.test(String(r.date)))
+      .map(r => ({date:String(r.date), title:r.title.trim(), body: typeof r.body === 'string' ? r.body : ''}));
+    if(obj.settings && typeof obj.settings.illustPrompt === 'string' && obj.settings.illustPrompt.trim()){
+      prompt = obj.settings.illustPrompt;
+    }
+    if(Array.isArray(obj.ideas)){
+      newIdeas = obj.ideas.filter(i => i && i.id && !ideas.some(x => x.id === i.id));
+    }
+    kind = 'JSONバックアップ';
+  }else{
+    recs = parseRaw(trimmed).filter(p => p.title && /^\d{8}$/.test(p.date));
+    kind = 'テキスト';
+  }
+
+  if(recs.length === 0 && newIdeas.length === 0 && !prompt){
+    setDataResult('取り込める内容が見つかりませんでした。', true);
+    return;
+  }
+  const isNew = r => !records.some(x => x.date === r.date && x.title === r.title);
+  const nNew = recs.filter(isNew).length;
+  const nUpd = recs.length - nNew;
+  pendingImport = {recs, newIdeas, prompt};
+  const parts = [`${kind}：記事 ${recs.length} 件（新規 ${nNew}／同じ日付・タイトルを上書き ${nUpd}）`];
+  if(newIdeas.length) parts.push(`ネタ帳に追加 ${newIdeas.length} 件`);
+  if(prompt) parts.push('イラストプロンプトを反映');
+  document.getElementById('dataPreviewText').textContent = parts.join('、');
+  document.getElementById('dataPreview').style.display = 'block';
+  setDataResult('');
+});
+
+document.getElementById('dataPreviewRunBtn').addEventListener('click', async () => {
+  if(!pendingImport) return;
+  const {recs, newIdeas, prompt} = pendingImport;
+  const btn = document.getElementById('dataPreviewRunBtn');
+  btn.disabled = true;
+  let added = 0, updated = 0, failed = 0;
+  const jobs = recs.map(r => {
+    const existing = records.find(x => x.date === r.date && x.title === r.title);
+    return {id: existing ? existing.id : recordsRef.push().key, isNew: !existing, data: r};
+  });
+  const batches = chunk(jobs, IMPORT_BATCH_SIZE);
+  for(let i = 0; i < batches.length; i++){
+    document.getElementById('dataPreviewText').textContent = `取り込み中… ${i * IMPORT_BATCH_SIZE}/${jobs.length} 件`;
+    const updates = {};
+    batches[i].forEach(j => { updates[j.id] = j.data; });
+    try{
+      await recordsRef.update(updates);
+      batches[i].forEach(j => j.isNew ? added++ : updated++);
+    }catch(err){
+      for(const j of batches[i]){
+        try{ await recordsRef.child(j.id).set(j.data); j.isNew ? added++ : updated++; }
+        catch(err2){ failed++; console.error('個別書き込み失敗', j, err2); }
+      }
+    }
+  }
+  let extra = '';
+  if(newIdeas.length){
+    ideas = ideas.concat(newIdeas);
+    await persistIdeas();
+    extra += `、ネタ ${newIdeas.length} 件追加`;
+  }
+  if(prompt){
+    try{ await settingsRef.update({illustPrompt: prompt}); illustPrompt = prompt; extra += '、プロンプト反映'; }
+    catch(err){ failed++; console.error('設定書き込み失敗', err); }
+  }
+  pendingImport = null;
+  btn.disabled = false;
+  document.getElementById('dataPreview').style.display = 'none';
+  setDataResult(`取り込み完了：記事 新規 ${added} 件、更新 ${updated} 件${extra}` + (failed ? `（失敗 ${failed} 件）` : ''), failed > 0);
+  if(failed) setSyncState('err');
 });
 
 document.querySelectorAll('[data-close]').forEach(btn => {
